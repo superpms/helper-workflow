@@ -34,8 +34,11 @@ final class WorkflowValidator
     /** @var array<string, array> 节点 uuid => 节点 */
     private array $nodes = [];
 
-    /** @param list<string> $namedNodes 已登记的具名节点名，为空时不检查 code 模式引用 */
-    private function __construct(private readonly array $namedNodes)
+    /**
+     * @param list<string> $namedNodes 已登记的具名节点名，为空时不检查 code 模式引用
+     * @param bool $standalone 单节点校验，不检查指向其他节点的引用是否存在
+     */
+    private function __construct(private readonly array $namedNodes, private readonly bool $standalone = false)
     {
     }
 
@@ -50,6 +53,27 @@ final class WorkflowValidator
     {
         $validator = new self($namedNodes);
         $validator->run($workflow);
+        return $validator->errors;
+    }
+
+    /**
+     * 校验单个节点自身的声明：uuid、名称、类型、input/output 结构声明、hook、断言与引用范围、推进映射、
+     * 条件判定、审批配置，以及后继列表与接线映射的格式。
+     * 后继与接线下游是否存在、下游 input 是否声明字段、接线节点归属、环与起始节点依赖完整工作流，由 validate() 校验。
+     *
+     * @param array $node 节点 JSON 解码后的数组
+     * @param list<string> $namedNodes 已登记的具名节点名；为空时不检查 code 模式引用
+     * @return list<array{node: string|null, path: string, message: string}> 错误列表，空数组为通过
+     */
+    public static function validateNode(array $node, array $namedNodes = []): array
+    {
+        $validator = new self($namedNodes, true);
+        $uuid = $node['uuid'] ?? null;
+        if (!is_string($uuid) || $uuid === '' || str_contains($uuid, '.')) {
+            $validator->error(null, 'uuid', '须为不含 . 的非空字符串');
+            return $validator->errors;
+        }
+        $validator->node($uuid, $node);
         return $validator->errors;
     }
 
@@ -228,7 +252,7 @@ final class WorkflowValidator
                 continue;
             }
             foreach ($list as $index => $target) {
-                if (!is_string($target) || !isset($this->nodes[$target])) {
+                if (!is_string($target) || $target === '' || (!$this->standalone && !isset($this->nodes[$target]))) {
                     $this->error($uuid, "{$path}[{$index}]", '指向的节点不存在');
                 } elseif ($target === $uuid) {
                     $this->error($uuid, "{$path}[{$index}]", '不能指向自身');
@@ -240,7 +264,8 @@ final class WorkflowValidator
     private function wire(string $uuid, array $node): void
     {
         $from = $node['from'] ?? null;
-        if (!is_string($from) || !isset($this->nodes[$from]) || ($this->nodes[$from]['type'] ?? null) === 'wire') {
+        if (!is_string($from) || $from === '' || $from === $uuid
+            || (!$this->standalone && (!isset($this->nodes[$from]) || ($this->nodes[$from]['type'] ?? null) === 'wire'))) {
             $this->error($uuid, 'from', '须指向一个非接线节点');
             return;
         }
@@ -265,9 +290,12 @@ final class WorkflowValidator
             if ($input->root !== 'node' || $input->node !== $from) {
                 $this->error($uuid, "{$path}.input", "须引用上游节点 \${$from}");
             }
-            if ($output->root !== 'node' || !isset($this->nodes[$output->node]) || $output->node === $from
-                || in_array($this->nodes[$output->node]['type'] ?? null, ['wire', null], true)) {
+            if ($output->root !== 'node' || $output->node === $from || $output->node === $uuid
+                || (!$this->standalone && (!isset($this->nodes[$output->node]) || in_array($this->nodes[$output->node]['type'] ?? null, ['wire', null], true)))) {
                 $this->error($uuid, "{$path}.output", '须引用一个存在的非接线下游节点');
+                continue;
+            }
+            if ($this->standalone) {
                 continue;
             }
             $target = $this->nodes[$output->node];
