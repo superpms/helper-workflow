@@ -1,0 +1,21 @@
+{
+    "name": "superpms/helper-workflow",
+    "license": "Apache-2.0",
+    "description": "pms helper workflow: workflow JSON validation, type declarations and reference paths",
+    "autoload": {
+        "psr-4": {
+            "pms\\helper\\workflow\\": "src/pms/helper/workflow/"
+        }
+    },
+    "authors": [
+        {
+            "name": "Guest",
+            "email": "kid666@88.com"
+        }
+    ],
+    "require": {
+        "php": ">=8.2",
+        "superpms/helper-fetch": "^1.0.0",
+        "superpms/program-condition": "^1.0"
+    }
+}

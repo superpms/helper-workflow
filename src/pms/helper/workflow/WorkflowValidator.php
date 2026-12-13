@@ -1,0 +1,651 @@
+<?php
+
+namespace pms\helper\workflow;
+
+use InvalidArgumentException;
+use pms\helper\fetch\Envelope;
+use pms\program\condition\ConditionExpression;
+
+/**
+ * 工作流 JSON 校验：结构、节点连接、类型声明、hook 与审批配置。
+ * server 设计时与调度网关运行时共用。
+ */
+final class WorkflowValidator
+{
+    public const VERSION = 1;
+    public const TYPES = ['action', 'condition', 'approval', 'wire'];
+    public const HOOKS = ['enter_check', 'enter_notify', 'advance', 'leave_check', 'leave_notify'];
+    public const MODES = ['code', 'assert', 'envelope', 'server'];
+    public const RESPONSE_FORMATS = ['json', 'xml', 'text'];
+    public const APPROVAL_MODES = ['sequence', 'counter-sign', 'or-sign', 'vote'];
+    public const APPROVALS_FIELD = 'approvals';
+    public const APPROVALS_TYPE = 'array<{uuid:string,approval:0|1}>';
+    public const BRANCHES = ['condition' => ['matched', 'unmatched'], 'approval' => ['approved', 'rejected']];
+    /** 条件节点判定在 hook 校验中使用的阶段名 */
+    public const CONDITION_STAGE = 'condition';
+
+    /** 不需要计算值的操作符 */
+    private const VALUELESS = ['is-empty', 'is-not-empty', 'is-null', 'is-not-null'];
+
+    /** @var list<array{node: string|null, path: string, message: string}> */
+    private array $errors = [];
+    /** @var array<string, true> 工作流引用的 runtime 字段 */
+    private array $runtime = [];
+    /** @var array<string, array> 节点 uuid => 节点 */
+    private array $nodes = [];
+
+    /** @param list<string> $namedNodes 已登记的具名节点名，为空时不检查 code 模式引用 */
+    private function __construct(private readonly array $namedNodes)
+    {
+    }
+
+    /**
+     * 校验工作流。
+     *
+     * @param array $workflow 工作流 JSON 解码后的数组
+     * @param list<string> $namedNodes 已登记的具名节点名；网关运行时传入，server 设计时省略
+     * @return list<array{node: string|null, path: string, message: string}> 错误列表，空数组为通过
+     */
+    public static function validate(array $workflow, array $namedNodes = []): array
+    {
+        $validator = new self($namedNodes);
+        $validator->run($workflow);
+        return $validator->errors;
+    }
+
+    /**
+     * 工作流中出现的全部 runtime 引用的字段名。
+     *
+     * @param array $workflow 已通过校验的工作流
+     * @return list<string>
+     */
+    public static function runtimeFields(array $workflow): array
+    {
+        $validator = new self([]);
+        $validator->run($workflow);
+        return array_keys($validator->runtime);
+    }
+
+    /**
+     * 非接线节点的后继：action 为 next，condition、approval 为两组分支按顺序合并。
+     *
+     * @return list<string>
+     */
+    public static function successors(array $node): array
+    {
+        if (isset(self::BRANCHES[$node['type']])) {
+            $list = [];
+            foreach (self::BRANCHES[$node['type']] as $branch) {
+                array_push($list, ...($node['branches'][$branch] ?? []));
+            }
+            return $list;
+        }
+        return $node['next'] ?? [];
+    }
+
+    /**
+     * 接线节点的下游，按 maps 指向次数从多到少，次数相同按首次出现顺序。
+     *
+     * @return list<string>
+     */
+    public static function wireTargets(array $wire): array
+    {
+        $counts = [];
+        foreach ($wire['maps'] as $map) {
+            $node = Reference::parse($map['output'])->node;
+            $counts[$node] = ($counts[$node] ?? 0) + 1;
+        }
+        $order = array_flip(array_keys($counts));
+        uksort($counts, static fn(string $a, string $b) => [$counts[$b], $order[$a]] <=> [$counts[$a], $order[$b]]);
+        return array_map('strval', array_keys($counts));
+    }
+
+    private function run(array $workflow): void
+    {
+        if (($workflow['version'] ?? null) !== self::VERSION) {
+            $this->error(null, 'version', '须为 ' . self::VERSION);
+        }
+        if (!is_string($workflow['uuid'] ?? null) || $workflow['uuid'] === '') {
+            $this->error(null, 'uuid', '须为非空字符串');
+        }
+        $nodes = $workflow['nodes'] ?? null;
+        if (!is_array($nodes) || !array_is_list($nodes) || $nodes === []) {
+            $this->error(null, 'nodes', '须为非空节点列表');
+            return;
+        }
+        foreach ($nodes as $index => $node) {
+            $uuid = is_array($node) ? ($node['uuid'] ?? null) : null;
+            if (!is_string($uuid) || $uuid === '' || str_contains($uuid, '.')) {
+                $this->error(null, "nodes[{$index}].uuid", '须为不含 . 的非空字符串');
+                continue;
+            }
+            if (isset($this->nodes[$uuid])) {
+                $this->error($uuid, "nodes[{$index}].uuid", '重复');
+                continue;
+            }
+            $this->nodes[$uuid] = $node;
+        }
+        foreach ($this->nodes as $uuid => $node) {
+            $this->node($uuid, $node);
+        }
+        $this->wireOwners();
+        $starts = $workflow['starts'] ?? null;
+        if (!is_array($starts) || !array_is_list($starts) || $starts === []) {
+            $this->error(null, 'starts', '须为非空节点 uuid 列表');
+        } else {
+            foreach ($starts as $index => $start) {
+                if (!is_string($start) || !isset($this->nodes[$start])) {
+                    $this->error(null, "starts[{$index}]", '指向的节点不存在');
+                } elseif ($this->nodes[$start]['type'] === 'wire') {
+                    $this->error($start, "starts[{$index}]", '接线节点不能作为起始节点');
+                }
+            }
+        }
+        $this->cycles();
+    }
+
+    private function node(string $uuid, array $node): void
+    {
+        if (!is_string($node['name'] ?? null) || $node['name'] === '') {
+            $this->error($uuid, 'name', '须为非空字符串');
+        }
+        $type = $node['type'] ?? null;
+        if (!in_array($type, self::TYPES, true)) {
+            $this->error($uuid, 'type', '须为 ' . implode('、', self::TYPES));
+            return;
+        }
+        if ($type === 'wire') {
+            $this->wire($uuid, $node);
+            return;
+        }
+        $input = $this->schema($uuid, $node, 'input');
+        $output = $this->schema($uuid, $node, 'output');
+        if ($type === 'approval' && $input !== null) {
+            if (!$input->has(self::APPROVALS_FIELD)
+                || $input->type(self::APPROVALS_FIELD)->canonical() !== Type::parse(self::APPROVALS_TYPE)->canonical()) {
+                $this->error($uuid, 'input.' . self::APPROVALS_FIELD, '审批节点须声明字段 approvals: ' . self::APPROVALS_TYPE);
+            }
+        }
+        $hooks = $node['hooks'] ?? [];
+        if (!is_array($hooks) || ($hooks !== [] && array_is_list($hooks))) {
+            $this->error($uuid, 'hooks', '须为对象');
+        } elseif ($input !== null && $output !== null) {
+            foreach ($hooks as $event => $hook) {
+                if (!in_array($event, self::HOOKS, true)) {
+                    $this->error($uuid, "hooks.{$event}", '未知事件，须为 ' . implode('、', self::HOOKS));
+                    continue;
+                }
+                $this->hook($uuid, $node, (string)$event, $hook, "hooks.{$event}", $output);
+            }
+        }
+        $props = $node['props'] ?? [];
+        if (!is_array($props)) {
+            $this->error($uuid, 'props', '须为对象');
+            $props = [];
+        }
+        if ($type === 'condition' && $output !== null) {
+            $this->hook($uuid, $node, self::CONDITION_STAGE, $props, 'props', $output);
+        }
+        if ($type === 'approval') {
+            $this->approval($uuid, $node, $props);
+        }
+        $this->links($uuid, $node);
+    }
+
+    private function schema(string $uuid, array $node, string $key): ?Schema
+    {
+        $declaration = $node[$key] ?? [];
+        if (!is_array($declaration)) {
+            $this->error($uuid, $key, '须为结构声明对象');
+            return null;
+        }
+        try {
+            return Schema::parse($declaration);
+        } catch (InvalidArgumentException $e) {
+            $this->error($uuid, $key, $e->getMessage());
+            return null;
+        }
+    }
+
+    private function links(string $uuid, array $node): void
+    {
+        $lists = [];
+        if (isset(self::BRANCHES[$node['type']])) {
+            $branches = $node['branches'] ?? null;
+            if (!is_array($branches)) {
+                $this->error($uuid, 'branches', '须包含 ' . implode('、', self::BRANCHES[$node['type']]));
+                return;
+            }
+            foreach (self::BRANCHES[$node['type']] as $branch) {
+                $lists["branches.{$branch}"] = $branches[$branch] ?? null;
+            }
+        } else {
+            $lists['next'] = $node['next'] ?? [];
+        }
+        foreach ($lists as $path => $list) {
+            if (!is_array($list) || !array_is_list($list)) {
+                $this->error($uuid, $path, '须为节点 uuid 列表');
+                continue;
+            }
+            foreach ($list as $index => $target) {
+                if (!is_string($target) || !isset($this->nodes[$target])) {
+                    $this->error($uuid, "{$path}[{$index}]", '指向的节点不存在');
+                } elseif ($target === $uuid) {
+                    $this->error($uuid, "{$path}[{$index}]", '不能指向自身');
+                }
+            }
+        }
+    }
+
+    private function wire(string $uuid, array $node): void
+    {
+        $from = $node['from'] ?? null;
+        if (!is_string($from) || !isset($this->nodes[$from]) || ($this->nodes[$from]['type'] ?? null) === 'wire') {
+            $this->error($uuid, 'from', '须指向一个非接线节点');
+            return;
+        }
+        $maps = $node['maps'] ?? null;
+        if (!is_array($maps) || !array_is_list($maps) || $maps === []) {
+            $this->error($uuid, 'maps', '须为非空映射列表');
+            return;
+        }
+        foreach ($maps as $index => $map) {
+            $path = "maps[{$index}]";
+            if (!is_array($map) || !is_string($map['input'] ?? null) || !is_string($map['output'] ?? null)) {
+                $this->error($uuid, $path, '须包含 input 与 output 引用');
+                continue;
+            }
+            try {
+                $input = Reference::parse($map['input']);
+                $output = Reference::parse($map['output']);
+            } catch (InvalidArgumentException $e) {
+                $this->error($uuid, $path, $e->getMessage());
+                continue;
+            }
+            if ($input->root !== 'node' || $input->node !== $from) {
+                $this->error($uuid, "{$path}.input", "须引用上游节点 \${$from}");
+            }
+            if ($output->root !== 'node' || !isset($this->nodes[$output->node]) || $output->node === $from
+                || in_array($this->nodes[$output->node]['type'] ?? null, ['wire', null], true)) {
+                $this->error($uuid, "{$path}.output", '须引用一个存在的非接线下游节点');
+                continue;
+            }
+            $target = $this->nodes[$output->node];
+            if (!is_array($target['input'] ?? []) || !array_key_exists($output->field(), self::declared($target['input'] ?? []))) {
+                $this->error($uuid, "{$path}.output", "下游节点 {$output->node} 的 input 未声明字段 {$output->field()}");
+            }
+        }
+    }
+
+    /** 接线节点只被 from 节点的后继列表引用一次。 */
+    private function wireOwners(): void
+    {
+        $owners = [];
+        foreach ($this->nodes as $uuid => $node) {
+            if (!in_array($node['type'] ?? null, ['action', 'condition', 'approval'], true)) {
+                continue;
+            }
+            foreach (self::successorsOf($node) as $target) {
+                if (is_string($target) && ($this->nodes[$target]['type'] ?? null) === 'wire') {
+                    $owners[$target][] = (string)$uuid;
+                }
+            }
+        }
+        foreach ($this->nodes as $uuid => $node) {
+            if (($node['type'] ?? null) !== 'wire') {
+                continue;
+            }
+            $list = $owners[$uuid] ?? [];
+            if ($list !== [(string)($node['from'] ?? '')]) {
+                $this->error($uuid, 'from', '接线节点须且只能出现在 from 节点的后继中');
+            }
+        }
+    }
+
+    private function hook(string $uuid, array $node, string $event, mixed $hook, string $path, Schema $output): void
+    {
+        if (!is_array($hook)) {
+            $this->error($uuid, $path, '须为对象');
+            return;
+        }
+        $check = in_array($event, ['enter_check', 'leave_check', self::CONDITION_STAGE], true);
+        $notify = in_array($event, ['enter_notify', 'leave_notify'], true);
+        $mode = $hook['mode'] ?? null;
+        $modes = $check ? self::MODES : ['code', 'envelope', 'server'];
+        if (!in_array($mode, $modes, true)) {
+            $this->error($uuid, "{$path}.mode", '须为 ' . implode('、', $modes));
+            return;
+        }
+        $request = $mode === 'envelope' || $mode === 'server';
+        if ($mode === 'envelope') {
+            $this->envelope($uuid, $hook['envelope'] ?? null, "{$path}.envelope");
+        }
+        if ($mode === 'server' && (!is_string($hook['api'] ?? null) || !str_starts_with($hook['api'], '/'))) {
+            $this->error($uuid, "{$path}.api", '须为以 / 开头的 server 内部接口路径');
+        }
+        if ($request && !$notify) {
+            $this->response($uuid, $hook['response'] ?? null, "{$path}.response", $mode === 'envelope');
+        }
+        $this->payload($uuid, $hook['payload'] ?? [], "{$path}.payload");
+        if ($mode === 'code') {
+            $this->named($uuid, $node, $path);
+        }
+
+        $roots = ['input', 'props', 'runtime', 'caller'];
+        if ($event === 'leave_check') {
+            $roots[] = 'output';
+        }
+        if ($request) {
+            $roots[] = 'response';
+        }
+        $judge = $hook['judge'] ?? null;
+        if ($check) {
+            $this->judge($uuid, $node, $mode, $judge, "{$path}.judge", $roots);
+        } elseif ($judge !== null) {
+            $this->error($uuid, "{$path}.judge", '只用于预检');
+        }
+        if (array_key_exists('output_map', $hook)) {
+            if ($event !== 'advance' || !$request) {
+                $this->error($uuid, "{$path}.output_map", '只用于 envelope、server 模式的推进 hook');
+            } else {
+                $this->outputMap($uuid, $hook['output_map'], "{$path}.output_map", $output, array_values(array_diff($roots, ['output'])));
+            }
+        }
+    }
+
+    private function judge(string $uuid, array $node, string $mode, mixed $judge, string $path, array $roots): void
+    {
+        if ($mode === 'code' && ($judge === null || $judge === ['type' => 'code'])) {
+            return;
+        }
+        $type = is_array($judge) ? ($judge['type'] ?? null) : null;
+        $allowed = match ($mode) {
+            'code' => ['code'],
+            'assert' => ['assert'],
+            default => ['assert', 'code'],
+        };
+        if (!in_array($type, $allowed, true)) {
+            $this->error($uuid, $path, 'type 须为 ' . implode('、', $allowed));
+            return;
+        }
+        if ($type === 'code') {
+            $this->named($uuid, $node, $path);
+            return;
+        }
+        $this->expression($uuid, $judge['expression'] ?? null, "{$path}.expression", $roots);
+    }
+
+    private function expression(string $uuid, mixed $expression, string $path, array $roots): void
+    {
+        $groups = is_array($expression) ? ($expression['groups'] ?? null) : null;
+        if (($expression['logic'] ?? null) !== 'or' || !is_array($groups) || !array_is_list($groups)) {
+            $this->error($uuid, $path, '须为 {logic: or, groups: []}');
+            return;
+        }
+        $logic = count($groups) > 1 ? ['and'] : ['and', 'or'];
+        foreach ($groups as $groupIndex => $group) {
+            $groupPath = "{$path}.groups[{$groupIndex}]";
+            $rules = is_array($group) ? ($group['rules'] ?? null) : null;
+            if (!in_array($group['logic'] ?? null, $logic, true) || !is_array($rules) || !array_is_list($rules)) {
+                $this->error($uuid, $groupPath, '须有 ' . implode('、', $logic) . ' 逻辑与 rules 列表');
+                continue;
+            }
+            foreach ($rules as $ruleIndex => $rule) {
+                $this->rule($uuid, $rule, "{$groupPath}.rules[{$ruleIndex}]", $roots);
+            }
+        }
+    }
+
+    private function rule(string $uuid, mixed $rule, string $path, array $roots): void
+    {
+        if (!is_array($rule)) {
+            $this->error($uuid, $path, '须为对象');
+            return;
+        }
+        $left = array_values(array_intersect(['item', 'formula'], array_keys($rule)));
+        if (count($left) !== 1) {
+            $this->error($uuid, $path, '计算数据须写 item、formula 二者之一');
+        } else {
+            $this->operand($uuid, $left[0], $rule[$left[0]], "{$path}.{$left[0]}", $roots);
+        }
+        $operator = $rule['operator'] ?? null;
+        if (!is_string($operator) || !isset(ConditionExpression::OPERATORS[$operator])) {
+            $this->error($uuid, "{$path}.operator", '未知的操作符');
+            return;
+        }
+        $right = array_values(array_intersect(['value', 'ref', 'value_formula'], array_keys($rule)));
+        if (in_array($operator, self::VALUELESS, true)) {
+            return;
+        }
+        if (count($right) > 1) {
+            $this->error($uuid, $path, '计算值只能写 value、ref、value_formula 之一');
+        } elseif ($right === []) {
+            $this->error($uuid, $path, '操作符 ' . $operator . ' 需要计算值');
+        } elseif ($right[0] !== 'value') {
+            $this->operand($uuid, $right[0] === 'ref' ? 'item' : 'formula', $rule[$right[0]], "{$path}.{$right[0]}", $roots);
+        }
+    }
+
+    /** 校验引用、公式操作数并记录 runtime 引用。 */
+    private function operand(string $uuid, string $kind, mixed $value, string $path, array $roots): void
+    {
+        if (!is_string($value)) {
+            $this->error($uuid, $path, '须为字符串');
+            return;
+        }
+        try {
+            $references = $kind === 'formula' ? Formula::references($value) : [Reference::parse($value)];
+        } catch (InvalidArgumentException $e) {
+            $this->error($uuid, $path, $e->getMessage());
+            return;
+        }
+        foreach ($references as $reference) {
+            if (!in_array($reference->root, $roots, true)) {
+                $this->error($uuid, $path, '此处只能引用 ' . implode('、', $roots));
+            } elseif ($reference->root === 'runtime') {
+                $this->runtime[$reference->field()] = true;
+            }
+        }
+    }
+
+    private function outputMap(string $uuid, mixed $maps, string $path, Schema $output, array $roots): void
+    {
+        if (!is_array($maps) || !array_is_list($maps)) {
+            $this->error($uuid, $path, '须为映射列表');
+            return;
+        }
+        foreach ($maps as $index => $map) {
+            $itemPath = "{$path}[{$index}]";
+            if (!is_array($map) || !is_string($map['output'] ?? null) || $map['output'] === '') {
+                $this->error($uuid, $itemPath, '须包含 output 字段路径');
+                continue;
+            }
+            $field = explode('.', $map['output'])[0];
+            if (!$output->has($field)) {
+                $this->error($uuid, "{$itemPath}.output", "节点 output 未声明字段 {$field}");
+            }
+            $source = array_values(array_intersect(['input', 'formula'], array_keys($map)));
+            if (count($source) !== 1) {
+                $this->error($uuid, $itemPath, '须写 input、formula 二者之一');
+                continue;
+            }
+            $this->operand($uuid, $source[0] === 'input' ? 'item' : 'formula', $map[$source[0]], "{$itemPath}.{$source[0]}", $roots);
+        }
+    }
+
+    private function response(string $uuid, mixed $response, string $path, bool $envelope): void
+    {
+        if (!is_array($response)) {
+            $this->error($uuid, $path, '须声明返回数据');
+            return;
+        }
+        if ($envelope && !in_array($response['format'] ?? null, self::RESPONSE_FORMATS, true)) {
+            $this->error($uuid, "{$path}.format", '须为 ' . implode('、', self::RESPONSE_FORMATS));
+        }
+        if (!is_string($response['schema'] ?? null)) {
+            $this->error($uuid, "{$path}.schema", '须为返回数据的类型声明');
+            return;
+        }
+        try {
+            Type::parse($response['schema']);
+        } catch (InvalidArgumentException $e) {
+            $this->error($uuid, "{$path}.schema", $e->getMessage());
+        }
+    }
+
+    private function payload(string $uuid, mixed $payload, string $path): void
+    {
+        if (!is_array($payload)) {
+            $this->error($uuid, $path, '须为对象');
+            return;
+        }
+        if (array_key_exists('fixed', $payload) && (!is_array($payload['fixed']) || ($payload['fixed'] !== [] && array_is_list($payload['fixed'])))) {
+            $this->error($uuid, "{$path}.fixed", '须为对象');
+        }
+        $props = $payload['props'] ?? [];
+        if (!is_array($props) || !array_is_list($props) || array_filter($props, static fn($name) => !is_string($name)) !== []) {
+            $this->error($uuid, "{$path}.props", '须为节点属性名列表');
+        }
+    }
+
+    private function envelope(string $uuid, mixed $envelope, string $path): void
+    {
+        if (!is_array($envelope)) {
+            $this->error($uuid, $path, '须为请求信封');
+            return;
+        }
+        try {
+            $parsed = Envelope::fromArray($envelope);
+        } catch (InvalidArgumentException $e) {
+            $this->error($uuid, $path, $e->getMessage());
+            return;
+        }
+        if (!in_array($parsed->method, ['POST', 'PUT', 'PATCH'], true)) {
+            $this->error($uuid, "{$path}.method", '须为 POST、PUT、PATCH');
+        }
+        $body = $parsed->body;
+        if ($body === null) {
+            return;
+        }
+        $content = $body['content'] ?? null;
+        if ($body['type'] !== 'json' || !is_array($content) || ($content !== [] && array_is_list($content))) {
+            $this->error($uuid, "{$path}.body", '须为 null、content 为对象的 json 请求体');
+        } elseif (array_key_exists('workflow', $content)) {
+            $this->error($uuid, "{$path}.body.content.workflow", '为网关保留键');
+        }
+    }
+
+    private function approval(string $uuid, array $node, array $props): void
+    {
+        $mode = $props['mode'] ?? null;
+        if (!in_array($mode, self::APPROVAL_MODES, true)) {
+            $this->error($uuid, 'props.mode', '须为 ' . implode('、', self::APPROVAL_MODES));
+        }
+        if ($mode === 'vote') {
+            $percent = $props['vote_percent'] ?? null;
+            if (!is_int($percent) || $percent < 1 || $percent > 100) {
+                $this->error($uuid, 'props.vote_percent', '投票须为 1 至 100 的整数');
+            }
+        }
+        $approvers = $props['approvers'] ?? null;
+        $source = is_array($approvers) ? ($approvers['source'] ?? null) : null;
+        if ($source === 'fixed') {
+            $list = $approvers['list'] ?? null;
+            if (!is_array($list) || !array_is_list($list) || $list === [] || array_filter($list, static fn($item) => !is_string($item) || $item === '') !== []) {
+                $this->error($uuid, 'props.approvers.list', '须为非空审批者 uuid 列表');
+            }
+            return;
+        }
+        if ($source !== 'envelope') {
+            $this->error($uuid, 'props.approvers.source', '须为 fixed、envelope');
+            return;
+        }
+        $this->envelope($uuid, $approvers['envelope'] ?? null, 'props.approvers.envelope');
+        $this->response($uuid, $approvers['response'] ?? null, 'props.approvers.response', true);
+        $this->payload($uuid, $approvers['payload'] ?? [], 'props.approvers.payload');
+        $judge = $approvers['judge'] ?? null;
+        if (!in_array($judge, ['plain', 'code'], true)) {
+            $this->error($uuid, 'props.approvers.judge', '须为 plain、code');
+        } elseif ($judge === 'code') {
+            $this->named($uuid, $node, 'props.approvers.judge');
+        }
+    }
+
+    private function named(string $uuid, array $node, string $path): void
+    {
+        if ($this->namedNodes !== [] && !in_array($node['name'] ?? null, $this->namedNodes, true)) {
+            $this->error($uuid, $path, "使用硬编码时具名节点 {$node['name']} 须已在网关登记");
+        }
+    }
+
+    private function cycles(): void
+    {
+        $state = [];
+        $visit = function (string $uuid) use (&$visit, &$state): bool {
+            $state[$uuid] = 1;
+            foreach ($this->edges($uuid) as $target) {
+                if (($state[$target] ?? 0) === 1) {
+                    $this->error($uuid, 'next', "经 {$target} 形成环");
+                    return false;
+                }
+                if (!isset($state[$target]) && !$visit($target)) {
+                    return false;
+                }
+            }
+            $state[$uuid] = 2;
+            return true;
+        };
+        foreach (array_keys($this->nodes) as $uuid) {
+            if (!isset($state[$uuid]) && !$visit((string)$uuid)) {
+                return;
+            }
+        }
+    }
+
+    /** @return list<string> 校验图使用的边，只含存在的节点 */
+    private function edges(string $uuid): array
+    {
+        $node = $this->nodes[$uuid];
+        $targets = [];
+        if (($node['type'] ?? null) === 'wire') {
+            foreach (is_array($node['maps'] ?? null) ? $node['maps'] : [] as $map) {
+                if (is_string($map['output'] ?? null) && str_starts_with($map['output'], '$')) {
+                    $targets[] = explode('.', substr($map['output'], 1))[0];
+                }
+            }
+        } elseif (in_array($node['type'] ?? null, ['action', 'condition', 'approval'], true)) {
+            $targets = self::successorsOf($node);
+        }
+        return array_values(array_filter(array_unique($targets), fn($target) => is_string($target) && isset($this->nodes[$target])));
+    }
+
+    /** 结构尚未校验的节点也能读取的后继列表。 */
+    private static function successorsOf(array $node): array
+    {
+        if (isset(self::BRANCHES[$node['type']])) {
+            $list = [];
+            foreach (self::BRANCHES[$node['type']] as $branch) {
+                $items = $node['branches'][$branch] ?? [];
+                array_push($list, ...(is_array($items) ? array_values($items) : []));
+            }
+            return $list;
+        }
+        $next = $node['next'] ?? [];
+        return is_array($next) ? array_values($next) : [];
+    }
+
+    /** @return array<string, true> 结构声明中的字段名（去掉可选标记） */
+    private static function declared(array $declaration): array
+    {
+        $names = [];
+        foreach (array_keys($declaration) as $key) {
+            $names[rtrim((string)$key, '?')] = true;
+        }
+        return $names;
+    }
+
+    private function error(?string $node, string $path, string $message): void
+    {
+        $this->errors[] = ['node' => $node, 'path' => $path, 'message' => $message];
+    }
+}
