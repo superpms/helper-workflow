@@ -31,6 +31,8 @@ final class WorkflowValidator
     private array $errors = [];
     /** @var array<string, true> 工作流引用的 runtime 字段 */
     private array $runtime = [];
+    /** @var array<string, true> 请求信封 glob 引用的公共请求名 */
+    private array $globs = [];
     /** @var array<string, array> 节点 uuid => 节点 */
     private array $nodes = [];
 
@@ -88,6 +90,19 @@ final class WorkflowValidator
         $validator = new self([]);
         $validator->run($workflow);
         return array_keys($validator->runtime);
+    }
+
+    /**
+     * 工作流中全部请求信封 glob 引用的公共请求名，运行时由 global_request 提供。
+     *
+     * @param array $workflow 已通过校验的工作流
+     * @return list<string>
+     */
+    public static function globNames(array $workflow): array
+    {
+        $validator = new self([]);
+        $validator->run($workflow);
+        return array_map('strval', array_keys($validator->globs));
     }
 
     /**
@@ -347,6 +362,9 @@ final class WorkflowValidator
         $request = $mode === 'envelope' || $mode === 'server';
         if ($mode === 'envelope') {
             $this->envelope($uuid, $hook['envelope'] ?? null, "{$path}.envelope");
+            $this->glob($uuid, array_key_exists('glob', $hook) ? $hook['glob'] : false, "{$path}.glob");
+        } elseif (array_key_exists('glob', $hook)) {
+            $this->error($uuid, "{$path}.glob", '只用于 envelope 模式');
         }
         if ($mode === 'server' && (!is_string($hook['api'] ?? null) || !str_starts_with($hook['api'], '/'))) {
             $this->error($uuid, "{$path}.api", '须为以 / 开头的 server 内部接口路径');
@@ -563,6 +581,24 @@ final class WorkflowValidator
         }
     }
 
+    /** 请求信封引用的公共请求：false 不引用，字符串引用一组，列表按顺序引用多组。 */
+    private function glob(string $uuid, mixed $glob, string $path): void
+    {
+        if ($glob === false) {
+            return;
+        }
+        $names = is_string($glob) ? [$glob] : $glob;
+        if (!is_array($names) || !array_is_list($names) || $names === []
+            || array_filter($names, static fn($name) => !is_string($name) || $name === '') !== []
+            || count(array_unique($names)) !== count($names)) {
+            $this->error($uuid, $path, '须为 false、公共请求名或不重复的公共请求名列表');
+            return;
+        }
+        foreach ($names as $name) {
+            $this->globs[$name] = true;
+        }
+    }
+
     private function approval(string $uuid, array $node, array $props): void
     {
         $mode = $props['mode'] ?? null;
@@ -589,6 +625,7 @@ final class WorkflowValidator
             return;
         }
         $this->envelope($uuid, $approvers['envelope'] ?? null, 'props.approvers.envelope');
+        $this->glob($uuid, array_key_exists('glob', $approvers) ? $approvers['glob'] : false, 'props.approvers.glob');
         $this->response($uuid, $approvers['response'] ?? null, 'props.approvers.response', true);
         $this->payload($uuid, $approvers['payload'] ?? [], 'props.approvers.payload');
         $judge = $approvers['judge'] ?? null;
