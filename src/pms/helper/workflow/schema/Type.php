@@ -1,6 +1,6 @@
 <?php
 
-namespace pms\helper\workflow;
+namespace pms\helper\workflow\schema;
 
 use InvalidArgumentException;
 

@@ -1,8 +1,12 @@
 <?php
 
-namespace pms\helper\workflow;
+namespace pms\helper\workflow\validator;
 
 use InvalidArgumentException;
+use pms\helper\workflow\expression\Formula;
+use pms\helper\workflow\expression\Reference;
+use pms\helper\workflow\schema\Schema;
+use pms\helper\workflow\schema\Type;
 use pms\helper\fetch\Envelope;
 use pms\program\condition\ConditionExpression;
 
