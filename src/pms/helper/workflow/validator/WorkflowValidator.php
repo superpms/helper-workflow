@@ -19,7 +19,7 @@ final class WorkflowValidator
     public const VERSION = 1;
     public const TYPES = ['action', 'condition', 'approval', 'wire'];
     public const HOOKS = ['enter_check', 'enter_notify', 'advance', 'leave_check', 'leave_notify'];
-    public const MODES = ['code', 'assert', 'envelope', 'server'];
+    public const MODES = ['code', 'assert', 'envelope'];
     public const RESPONSE_FORMATS = ['json', 'xml', 'text'];
     public const APPROVAL_MODES = ['sequence', 'counter-sign', 'or-sign', 'vote'];
     public const APPROVALS_FIELD = 'approvals';
@@ -35,8 +35,8 @@ final class WorkflowValidator
     private array $errors = [];
     /** @var array<string, true> 工作流引用的 runtime 字段 */
     private array $runtime = [];
-    /** @var array<string, true> 请求信封 glob 引用的公共请求名 */
-    private array $globs = [];
+    /** @var array<string, true> 请求信封 global 引用的公共请求名 */
+    private array $globals = [];
     /** @var array<string, array> 节点 uuid => 节点 */
     private array $nodes = [];
 
@@ -97,16 +97,16 @@ final class WorkflowValidator
     }
 
     /**
-     * 工作流中全部请求信封 glob 引用的公共请求名，运行时由 global_request 提供。
+     * 工作流中全部请求信封 global 引用的公共请求名，运行时由 global_request 提供。
      *
      * @param array $workflow 已通过校验的工作流
      * @return list<string>
      */
-    public static function globNames(array $workflow): array
+    public static function globalNames(array $workflow): array
     {
         $validator = new self([]);
         $validator->run($workflow);
-        return array_map('strval', array_keys($validator->globs));
+        return array_map('strval', array_keys($validator->globals));
     }
 
     /**
@@ -358,23 +358,20 @@ final class WorkflowValidator
         $check = in_array($event, ['enter_check', 'leave_check', self::CONDITION_STAGE], true);
         $notify = in_array($event, ['enter_notify', 'leave_notify'], true);
         $mode = $hook['mode'] ?? null;
-        $modes = $check ? self::MODES : ['code', 'envelope', 'server'];
+        $modes = $check ? self::MODES : ['code', 'envelope'];
         if (!in_array($mode, $modes, true)) {
             $this->error($uuid, "{$path}.mode", '须为 ' . implode('、', $modes));
             return;
         }
-        $request = $mode === 'envelope' || $mode === 'server';
-        if ($mode === 'envelope') {
+        $request = $mode === 'envelope';
+        if ($request) {
             $this->envelope($uuid, $hook['envelope'] ?? null, "{$path}.envelope");
-            $this->glob($uuid, array_key_exists('glob', $hook) ? $hook['glob'] : false, "{$path}.glob");
-        } elseif (array_key_exists('glob', $hook)) {
-            $this->error($uuid, "{$path}.glob", '只用于 envelope 模式');
-        }
-        if ($mode === 'server' && (!is_string($hook['api'] ?? null) || !str_starts_with($hook['api'], '/'))) {
-            $this->error($uuid, "{$path}.api", '须为以 / 开头的 server 内部接口路径');
+            $this->global($uuid, array_key_exists('global', $hook) ? $hook['global'] : false, "{$path}.global");
+        } elseif (array_key_exists('global', $hook)) {
+            $this->error($uuid, "{$path}.global", '只用于 envelope 模式');
         }
         if ($request && !$notify) {
-            $this->response($uuid, $hook['response'] ?? null, "{$path}.response", $mode === 'envelope');
+            $this->response($uuid, $hook['response'] ?? null, "{$path}.response");
         }
         $this->payload($uuid, $hook['payload'] ?? [], "{$path}.payload");
         if ($mode === 'code') {
@@ -396,7 +393,7 @@ final class WorkflowValidator
         }
         if (array_key_exists('output_map', $hook)) {
             if ($event !== 'advance' || !$request) {
-                $this->error($uuid, "{$path}.output_map", '只用于 envelope、server 模式的推进 hook');
+                $this->error($uuid, "{$path}.output_map", '只用于 envelope 模式的推进 hook');
             } else {
                 $this->outputMap($uuid, $hook['output_map'], "{$path}.output_map", $output, array_values(array_diff($roots, ['output'])));
             }
@@ -523,13 +520,13 @@ final class WorkflowValidator
         }
     }
 
-    private function response(string $uuid, mixed $response, string $path, bool $envelope): void
+    private function response(string $uuid, mixed $response, string $path): void
     {
         if (!is_array($response)) {
             $this->error($uuid, $path, '须声明返回数据');
             return;
         }
-        if ($envelope && !in_array($response['format'] ?? null, self::RESPONSE_FORMATS, true)) {
+        if (!in_array($response['format'] ?? null, self::RESPONSE_FORMATS, true)) {
             $this->error($uuid, "{$path}.format", '须为 ' . implode('、', self::RESPONSE_FORMATS));
         }
         if (!is_string($response['schema'] ?? null)) {
@@ -570,28 +567,28 @@ final class WorkflowValidator
             $this->error($uuid, $path, $e->getMessage());
             return;
         }
-        if (!in_array($parsed->method, ['POST', 'PUT', 'PATCH'], true)) {
-            $this->error($uuid, "{$path}.method", '须为 POST、PUT、PATCH');
+        if (!in_array($parsed->request['method'], ['POST', 'PUT', 'PATCH'], true)) {
+            $this->error($uuid, "{$path}.request.method", '须为 POST、PUT、PATCH');
         }
-        $body = $parsed->body;
+        $body = $parsed->request['body'];
         if ($body === null) {
             return;
         }
         $content = $body['content'] ?? null;
         if ($body['type'] !== 'json' || !is_array($content) || ($content !== [] && array_is_list($content))) {
-            $this->error($uuid, "{$path}.body", '须为 null、content 为对象的 json 请求体');
+            $this->error($uuid, "{$path}.request.body", '须为 null、content 为对象的 json 请求体');
         } elseif (array_key_exists('workflow', $content)) {
-            $this->error($uuid, "{$path}.body.content.workflow", '为网关保留键');
+            $this->error($uuid, "{$path}.request.body.content.workflow", '为网关保留键');
         }
     }
 
     /** 请求信封引用的公共请求：false 不引用，字符串引用一组，列表按顺序引用多组。 */
-    private function glob(string $uuid, mixed $glob, string $path): void
+    private function global(string $uuid, mixed $global, string $path): void
     {
-        if ($glob === false) {
+        if ($global === false) {
             return;
         }
-        $names = is_string($glob) ? [$glob] : $glob;
+        $names = is_string($global) ? [$global] : $global;
         if (!is_array($names) || !array_is_list($names) || $names === []
             || array_filter($names, static fn($name) => !is_string($name) || $name === '') !== []
             || count(array_unique($names)) !== count($names)) {
@@ -599,7 +596,7 @@ final class WorkflowValidator
             return;
         }
         foreach ($names as $name) {
-            $this->globs[$name] = true;
+            $this->globals[$name] = true;
         }
     }
 
@@ -629,8 +626,8 @@ final class WorkflowValidator
             return;
         }
         $this->envelope($uuid, $approvers['envelope'] ?? null, 'props.approvers.envelope');
-        $this->glob($uuid, array_key_exists('glob', $approvers) ? $approvers['glob'] : false, 'props.approvers.glob');
-        $this->response($uuid, $approvers['response'] ?? null, 'props.approvers.response', true);
+        $this->global($uuid, array_key_exists('global', $approvers) ? $approvers['global'] : false, 'props.approvers.global');
+        $this->response($uuid, $approvers['response'] ?? null, 'props.approvers.response');
         $this->payload($uuid, $approvers['payload'] ?? [], 'props.approvers.payload');
         $judge = $approvers['judge'] ?? null;
         if (!in_array($judge, ['plain', 'code'], true)) {

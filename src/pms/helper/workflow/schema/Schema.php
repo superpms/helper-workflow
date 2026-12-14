@@ -10,9 +10,72 @@ use InvalidArgumentException;
  */
 final class Schema
 {
-    /** @param array<string, array{type: Type, required: bool}> $fields */
+    private const FIELD_NAME = '/^[A-Za-z_][A-Za-z0-9_]*$/D';
+
+    /** @param array<string, array{type: Type, required: bool, desc?: string}> $fields */
     private function __construct(private readonly array $fields)
     {
+    }
+
+    /** 按节点类的字段规则构建结构。未指定 required 的字段为可选。 */
+    public static function fromRules(array $rules): self
+    {
+        $fields = [];
+        foreach ($rules as $name => $rule) {
+            if (!is_string($name) || !preg_match(self::FIELD_NAME, $name)) {
+                throw new InvalidArgumentException("字段名 {$name} 无效，必填性由 required 声明");
+            }
+            if (!is_array($rule) || !is_string($rule['type'] ?? null)
+                || array_diff_key($rule, ['type' => true, 'required' => true, 'desc' => true]) !== []
+                || (array_key_exists('required', $rule) && !is_bool($rule['required']))
+                || (array_key_exists('desc', $rule) && !is_string($rule['desc']))) {
+                throw new InvalidArgumentException("字段 {$name} 须按 type、required、desc 声明");
+            }
+            $fields[$name] = [
+                'type' => Type::parse($rule['type']),
+                'required' => $rule['required'] ?? false,
+                'desc' => $rule['desc'] ?? '',
+            ];
+        }
+        return new self($fields);
+    }
+
+    /** 导出规范化字段信息，保留业务描述。 */
+    public function rules(): array
+    {
+        return array_map(static fn(array $field) => [
+            'type' => $field['type']->canonical(),
+            'required' => $field['required'],
+            'desc' => $field['desc'] ?? '',
+        ], $this->fields);
+    }
+
+    /** 导出网关使用的字段名与类型声明。 */
+    public function declaration(): array
+    {
+        $declaration = [];
+        foreach ($this->fields as $name => $field) {
+            $declaration[$name . ($field['required'] ? '' : '?')] = $field['type']->canonical();
+        }
+        return $declaration;
+    }
+
+    /** 将业务字段转换为带类型的工作流数据，按声明校验必填项和值。 */
+    public function encode(array $values): array
+    {
+        $data = [];
+        foreach ($this->pick($values) as $name => $value) {
+            $data[$name] = $this->wrap($name, $value);
+        }
+        $this->check($data, '节点数据');
+        return $data;
+    }
+
+    /** 从工作流数据读取经过校验的业务字段。 */
+    public function decode(array $data): array
+    {
+        $this->check($data, '节点数据');
+        return array_map(static fn(array $field) => $field['value'], $this->pick($data));
     }
 
     /** 解析结构声明，字段名、类型声明错误时抛出异常。 */
@@ -26,7 +89,7 @@ final class Schema
             $key = (string)$key;
             $required = !str_ends_with($key, '?');
             $name = $required ? $key : substr($key, 0, -1);
-            if (preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $name) !== 1) {
+            if (!preg_match(self::FIELD_NAME, $name)) {
                 throw new InvalidArgumentException("结构声明字段名 {$key} 无效");
             }
             if (isset($fields[$name])) {

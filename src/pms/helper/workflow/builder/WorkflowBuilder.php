@@ -19,28 +19,47 @@ final class WorkflowBuilder
     {
     }
 
-    /** 将节点定义实例化，同一定义可多次使用。 */
-    public function add(string $uuid, NodeBuilder $node): self
+    /** 以节点实例的 UUID 注册，允许同一节点类的多个实例。 */
+    public function add(NodeBuilder $node): self
     {
-        if (isset($this->nodes[$uuid])) {
-            throw new InvalidArgumentException("节点 {$uuid} 重复");
+        if (isset($this->nodes[$node->uuid])) {
+            throw new InvalidArgumentException("节点 {$node->uuid} 重复");
         }
-        $this->nodes[$uuid] = $node->build($uuid);
+        $this->nodes[$node->uuid] = $node->build();
         return $this;
     }
 
     /** 设置工作流的起始节点。 */
-    public function starts(string ...$uuids): self
+    public function starts(NodeBuilder ...$nodes): self
     {
-        $this->starts = $uuids;
+        $this->starts = array_column($nodes, 'uuid');
         return $this;
     }
 
     /** 连接已添加的节点。条件与审批节点须指定分支。 */
-    public function connect(string $from, string $to, ?string $branch = null): self
+    public function connect(NodeBuilder $from, NodeBuilder $to, ?string $branch = null): self
     {
-        if (!isset($this->nodes[$from], $this->nodes[$to])) {
-            throw new InvalidArgumentException("连接 {$from} → {$to} 的节点未添加");
+        if (!isset($this->nodes[$to->uuid])) {
+            throw new InvalidArgumentException("下游节点 {$to->uuid} 未添加");
+        }
+        $this->link($from->uuid, $to->uuid, $branch);
+        return $this;
+    }
+
+    /** 从上游节点的指定分支添加接线，按 maps 映射到各下游输入。 */
+    public function wire(NodeBuilder $from, array $maps, ?string $branch = null): self
+    {
+        $uuid = NodeBuilder::newUuid();
+        $this->link($from->uuid, $uuid, $branch);
+        $this->nodes[$uuid] = ['uuid' => $uuid, 'name' => 'wire', 'type' => 'wire', 'from' => $from->uuid, 'maps' => $maps];
+        return $this;
+    }
+
+    /** 更新本工作流保存的后继，保持节点实例独立。 */
+    private function link(string $from, string $to, ?string $branch): void
+    {
+        if (!isset($this->nodes[$from])) {
+            throw new InvalidArgumentException("上游节点 {$from} 未添加");
         }
         $source = &$this->nodes[$from];
         if ($branch === null && isset($source['next'])) {
@@ -50,17 +69,6 @@ final class WorkflowBuilder
         } else {
             throw new InvalidArgumentException("节点 {$from} 的分支无效");
         }
-        return $this;
-    }
-
-    /** 从指定上游添加接线节点，按标准 maps 映射到各下游输入。 */
-    public function wire(string $uuid, string $from, array $maps, ?string $branch = null): self
-    {
-        if (isset($this->nodes[$uuid])) {
-            throw new InvalidArgumentException("节点 {$uuid} 重复");
-        }
-        $this->nodes[$uuid] = ['uuid' => $uuid, 'name' => 'wire', 'type' => 'wire', 'from' => $from, 'maps' => $maps];
-        return $this->connect($from, $uuid, $branch);
     }
 
     /** 校验全图及直接连接的同名字段类型。必填字段可以在停留后补交。 */
