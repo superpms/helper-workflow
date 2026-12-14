@@ -5,6 +5,7 @@ namespace pms\helper\workflow\validator;
 use InvalidArgumentException;
 use pms\helper\workflow\expression\Formula;
 use pms\helper\workflow\expression\Reference;
+use pms\helper\workflow\expression\RequestTemplate;
 use pms\helper\workflow\schema\Schema;
 use pms\helper\workflow\schema\Type;
 use pms\helper\fetch\Envelope;
@@ -20,7 +21,6 @@ final class WorkflowValidator
     public const TYPES = ['action', 'condition', 'approval', 'wire'];
     public const HOOKS = ['enter_check', 'enter_notify', 'advance', 'leave_check', 'leave_notify'];
     public const MODES = ['code', 'assert', 'envelope'];
-    public const RESPONSE_FORMATS = ['json', 'xml', 'text'];
     public const APPROVAL_MODES = ['sequence', 'counter-sign', 'or-sign', 'vote'];
     public const APPROVALS_FIELD = 'approvals';
     public const APPROVALS_TYPE = 'array<{uuid:string,approval:0|1}>';
@@ -363,63 +363,62 @@ final class WorkflowValidator
             $this->error($uuid, "{$path}.mode", '须为 ' . implode('、', $modes));
             return;
         }
+        $roots = ['input', 'props', 'runtime', 'caller'];
+        if (in_array($event, ['leave_check', 'leave_notify'], true)) {
+            $roots[] = 'output';
+        }
         $request = $mode === 'envelope';
+        $async = array_key_exists('async', $hook);
         if ($request) {
-            $this->envelope($uuid, $hook['envelope'] ?? null, "{$path}.envelope");
-            $this->global($uuid, array_key_exists('global', $hook) ? $hook['global'] : false, "{$path}.global");
+            $this->envelope($uuid, $hook, $path, $roots, !$notify, $async);
+            $roots[] = 'response';
         } elseif (array_key_exists('global', $hook)) {
             $this->error($uuid, "{$path}.global", '只用于 envelope 模式');
         }
-        if ($request && !$notify) {
-            $this->response($uuid, $hook['response'] ?? null, "{$path}.response");
+        if ($async) {
+            $query = $hook['async'];
+            if (!$request || $event !== 'advance' || !is_array($query)) {
+                $this->error($uuid, "{$path}.async", '仅信封推进支持异步查询对象');
+            } else {
+                foreach (['interval_seconds', 'timeout_seconds'] as $key) {
+                    if (!is_int($query[$key] ?? null) || $query[$key] <= 0) {
+                        $this->error($uuid, "{$path}.async.{$key}", '须为正整数秒');
+                    }
+                }
+                if (is_int($query['interval_seconds'] ?? null) && is_int($query['timeout_seconds'] ?? null)
+                    && $query['timeout_seconds'] <= $query['interval_seconds']) {
+                    $this->error($uuid, "{$path}.async.timeout_seconds", '须大于查询间隔');
+                }
+                $this->envelope($uuid, $query, "{$path}.async", $roots, true, true, true);
+            }
         }
         $this->payload($uuid, $hook['payload'] ?? [], "{$path}.payload");
         if ($mode === 'code') {
             $this->named($uuid, $node, $path);
         }
-
-        $roots = ['input', 'props', 'runtime', 'caller'];
-        if ($event === 'leave_check') {
-            $roots[] = 'output';
+        if ($mode === 'assert') {
+            $this->expression($uuid, $hook['expression'] ?? null, "{$path}.expression", $roots);
         }
-        if ($request) {
-            $roots[] = 'response';
-        }
-        $judge = $hook['judge'] ?? null;
-        if ($check) {
-            $this->judge($uuid, $node, $mode, $judge, "{$path}.judge", $roots);
-        } elseif ($judge !== null) {
-            $this->error($uuid, "{$path}.judge", '只用于预检');
+        if ($check && $request) {
+            $judge = $hook['judge'] ?? null;
+            $type = $judge['type'] ?? null;
+            if ($type === 'assert') {
+                $this->expression($uuid, $judge['expression'] ?? null, "{$path}.judge.expression", $roots);
+            } elseif ($type === 'code') {
+                $this->named($uuid, $node, "{$path}.judge");
+            } else {
+                $this->error($uuid, "{$path}.judge", 'type 须为 assert、code');
+            }
+        } elseif (array_key_exists('judge', $hook)) {
+            $this->error($uuid, "{$path}.judge", '只用于信封预检与条件判定');
         }
         if (array_key_exists('output_map', $hook)) {
             if ($event !== 'advance' || !$request) {
                 $this->error($uuid, "{$path}.output_map", '只用于 envelope 模式的推进 hook');
             } else {
-                $this->outputMap($uuid, $hook['output_map'], "{$path}.output_map", $output, array_values(array_diff($roots, ['output'])));
+                $this->outputMap($uuid, $hook['output_map'], "{$path}.output_map", $output, $roots);
             }
         }
-    }
-
-    private function judge(string $uuid, array $node, string $mode, mixed $judge, string $path, array $roots): void
-    {
-        if ($mode === 'code' && ($judge === null || $judge === ['type' => 'code'])) {
-            return;
-        }
-        $type = is_array($judge) ? ($judge['type'] ?? null) : null;
-        $allowed = match ($mode) {
-            'code' => ['code'],
-            'assert' => ['assert'],
-            default => ['assert', 'code'],
-        };
-        if (!in_array($type, $allowed, true)) {
-            $this->error($uuid, $path, 'type 须为 ' . implode('、', $allowed));
-            return;
-        }
-        if ($type === 'code') {
-            $this->named($uuid, $node, $path);
-            return;
-        }
-        $this->expression($uuid, $judge['expression'] ?? null, "{$path}.expression", $roots);
     }
 
     private function expression(string $uuid, mixed $expression, string $path, array $roots): void
@@ -489,6 +488,8 @@ final class WorkflowValidator
         foreach ($references as $reference) {
             if (!in_array($reference->root, $roots, true)) {
                 $this->error($uuid, $path, '此处只能引用 ' . implode('、', $roots));
+            } elseif ($reference->root === 'response' && !in_array($reference->field(), ['result', 'output'], true)) {
+                $this->error($uuid, $path, '响应引用须从 response.result、response.output 取值');
             } elseif ($reference->root === 'runtime') {
                 $this->runtime[$reference->field()] = true;
             }
@@ -511,32 +512,15 @@ final class WorkflowValidator
             if (!$output->has($field)) {
                 $this->error($uuid, "{$itemPath}.output", "节点 output 未声明字段 {$field}");
             }
-            $source = array_values(array_intersect(['input', 'formula'], array_keys($map)));
+            $source = array_values(array_intersect(['input', 'formula', 'value'], array_keys($map)));
             if (count($source) !== 1) {
-                $this->error($uuid, $itemPath, '须写 input、formula 二者之一');
+                $this->error($uuid, $itemPath, '须写 input、formula、value 其中一项');
+                continue;
+            }
+            if ($source[0] === 'value') {
                 continue;
             }
             $this->operand($uuid, $source[0] === 'input' ? 'item' : 'formula', $map[$source[0]], "{$itemPath}.{$source[0]}", $roots);
-        }
-    }
-
-    private function response(string $uuid, mixed $response, string $path): void
-    {
-        if (!is_array($response)) {
-            $this->error($uuid, $path, '须声明返回数据');
-            return;
-        }
-        if (!in_array($response['format'] ?? null, self::RESPONSE_FORMATS, true)) {
-            $this->error($uuid, "{$path}.format", '须为 ' . implode('、', self::RESPONSE_FORMATS));
-        }
-        if (!is_string($response['schema'] ?? null)) {
-            $this->error($uuid, "{$path}.schema", '须为返回数据的类型声明');
-            return;
-        }
-        try {
-            Type::parse($response['schema']);
-        } catch (InvalidArgumentException $e) {
-            $this->error($uuid, "{$path}.schema", $e->getMessage());
         }
     }
 
@@ -555,30 +539,44 @@ final class WorkflowValidator
         }
     }
 
-    private function envelope(string $uuid, mixed $envelope, string $path): void
+    /** 读取响应时由信封声明匹配条件。只有查询可引用首次请求的结果。 */
+    private function envelope(string $uuid, array $hook, string $path, array $roots, bool $read, bool $async = false, bool $query = false): void
     {
-        if (!is_array($envelope)) {
+        $this->global($uuid, array_key_exists('global', $hook) ? $hook['global'] : false, "{$path}.global");
+        $path .= '.envelope';
+        if (!is_array($hook['envelope'] ?? null)) {
             $this->error($uuid, $path, '须为请求信封');
             return;
         }
         try {
-            $parsed = Envelope::fromArray($envelope);
+            $parsed = Envelope::fromArray($hook['envelope']);
+            RequestTemplate::bind($parsed->request, function (string $ref) use ($uuid, $path, $roots): string {
+                if ($ref !== 'workflow') {
+                    $this->operand($uuid, 'item', $ref, "{$path}.request", $roots);
+                }
+                return $ref;
+            });
         } catch (InvalidArgumentException $e) {
             $this->error($uuid, $path, $e->getMessage());
             return;
         }
-        if (!in_array($parsed->request['method'], ['POST', 'PUT', 'PATCH'], true)) {
-            $this->error($uuid, "{$path}.request.method", '须为 POST、PUT、PATCH');
+        if ($parsed->response['mode'] !== 'buffer') {
+            $this->error($uuid, "{$path}.response.mode", '工作流信封须使用 buffer');
         }
-        $body = $parsed->request['body'];
-        if ($body === null) {
+        if (!$read) {
             return;
         }
-        $content = $body['content'] ?? null;
-        if ($body['type'] !== 'json' || !is_array($content) || ($content !== [] && array_is_list($content))) {
-            $this->error($uuid, "{$path}.request.body", '须为 null、content 为对象的 json 请求体');
-        } elseif (array_key_exists('workflow', $content)) {
-            $this->error($uuid, "{$path}.request.body.content.workflow", '为网关保留键');
+        $cases = $parsed->response['cases'] ?? [];
+        if (!$cases) {
+            $this->error($uuid, "{$path}.response.cases", '须声明响应分支');
+            return;
+        }
+        $results = array_column($cases, 'result');
+        if (array_diff($results, $async ? ['complete', 'fail', 'wait'] : ['complete', 'fail'])) {
+            $this->error($uuid, "{$path}.response.cases", '响应结果与执行方式不匹配');
+        }
+        if ($async && !in_array($query ? 'complete' : 'wait', $results, true)) {
+            $this->error($uuid, "{$path}.response.cases", $query ? '查询须有 complete 分支' : '首次请求须有 wait 分支');
         }
     }
 
@@ -625,9 +623,7 @@ final class WorkflowValidator
             $this->error($uuid, 'props.approvers.source', '须为 fixed、envelope');
             return;
         }
-        $this->envelope($uuid, $approvers['envelope'] ?? null, 'props.approvers.envelope');
-        $this->global($uuid, array_key_exists('global', $approvers) ? $approvers['global'] : false, 'props.approvers.global');
-        $this->response($uuid, $approvers['response'] ?? null, 'props.approvers.response');
+        $this->envelope($uuid, $approvers, 'props.approvers', ['input', 'runtime', 'props', 'caller'], true);
         $this->payload($uuid, $approvers['payload'] ?? [], 'props.approvers.payload');
         $judge = $approvers['judge'] ?? null;
         if (!in_array($judge, ['plain', 'code'], true)) {
