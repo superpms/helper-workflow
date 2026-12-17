@@ -5,10 +5,10 @@ namespace pms\helper\workflow\validator;
 use InvalidArgumentException;
 use pms\helper\workflow\expression\Formula;
 use pms\helper\workflow\expression\Reference;
-use pms\helper\workflow\expression\RequestTemplate;
 use pms\helper\workflow\schema\Schema;
 use pms\helper\workflow\schema\Type;
 use pms\helper\fetch\Envelope;
+use pms\helper\fetch\RequestTemplate;
 use pms\program\condition\ConditionExpression;
 
 /**
