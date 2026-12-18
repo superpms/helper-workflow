@@ -10,7 +10,7 @@ use pms\helper\workflow\expression\Reference;
 use pms\program\condition\ConditionExpression;
 
 /**
- * 工作流 JSON 校验：结构、节点连接、字段规则、hook、请求信封模板、条件判定与审批配置。
+ * 工作流信封校验：结构、节点连接、字段规则、hook、请求信封模板、条件判定与审批配置。
  * server 设计时与调度网关运行时共用。
  */
 final class WorkflowValidator
@@ -57,7 +57,7 @@ final class WorkflowValidator
     /**
      * 校验工作流。
      *
-     * @param array $workflow 工作流 JSON 解码后的数组
+     * @param array $workflow 工作流信封解码后的数组
      * @param list<string> $namedNodes 已登记的具名节点名；网关运行时传入，server 设计时省略
      * @return list<array{node: string|null, path: string, message: string}> 错误列表，空数组为通过
      */

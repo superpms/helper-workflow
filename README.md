@@ -1,6 +1,6 @@
 # helper-workflow
 
-SuperPMS 工作流 Composer 包：工作流 JSON 校验、节点与工作流构建、引用路径取值与写入、公式文本校验。字段规则与请求信封模板由 `superpms/helper-fetch` 的 `ParamRules`、`EnvelopeTemplate` 提供。server 设计流程时与调度网关 `superpms/workflow` 运行时共用。
+SuperPMS 工作流 Composer 包：工作流信封校验、节点与工作流构建、引用路径取值与写入、公式文本校验。字段规则与请求信封模板由 `superpms/helper-fetch` 的 `ParamRules`、`EnvelopeTemplate` 提供。server 设计流程时与调度网关 `superpms/workflow` 运行时共用。
 
 ## 安装
 
