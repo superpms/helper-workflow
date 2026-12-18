@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace pms\helper\workflow\builder;
 
 use InvalidArgumentException;
-use pms\helper\workflow\schema\Schema;
+use pms\helper\fetch\ParamRules;
 use pms\helper\workflow\validator\WorkflowValidator;
 
 /** 组合节点实例、起点与连接，输出可交给调度网关的工作流。 */
@@ -13,6 +13,7 @@ final class WorkflowBuilder
 {
     private array $nodes = [];
     private array $starts = [];
+    private array $runtime = [];
 
     /** 指定本次工作流的标识。 */
     public function __construct(private readonly string $uuid)
@@ -26,6 +27,13 @@ final class WorkflowBuilder
             throw new InvalidArgumentException("节点 {$node->uuid} 重复");
         }
         $this->nodes[$node->uuid] = $node->build();
+        return $this;
+    }
+
+    /** 声明运行上下文的字段规则，调用方每次运行按此提交 runtime。 */
+    public function runtime(array $rules): self
+    {
+        $this->runtime = ParamRules::fromArray($rules, 'runtime')->toArray();
         return $this;
     }
 
@@ -77,6 +85,7 @@ final class WorkflowBuilder
         $workflow = [
             'version' => WorkflowValidator::VERSION,
             'uuid' => $this->uuid,
+            'runtime' => (object)$this->runtime,
             'starts' => $this->starts,
             'nodes' => array_values($this->nodes),
         ];
@@ -89,14 +98,14 @@ final class WorkflowBuilder
             if ($node['type'] === 'wire') {
                 continue;
             }
-            $output = Schema::parse($node['output']);
+            $output = ParamRules::fromArray($node['output'], 'output');
             foreach (WorkflowValidator::successors($node) as $target) {
                 if ($this->nodes[$target]['type'] === 'wire') {
                     continue;
                 }
-                $input = Schema::parse($this->nodes[$target]['input']);
+                $input = ParamRules::fromArray($this->nodes[$target]['input'], 'input');
                 foreach (array_intersect($output->names(), $input->names()) as $name) {
-                    if ($output->type($name)->canonical() !== $input->type($name)->canonical()) {
+                    if (!ParamRules::sameType($output, $name, $input, $name)) {
                         throw new InvalidArgumentException("节点 {$node['uuid']} → {$target} 的字段 {$name} 类型不一致");
                     }
                 }

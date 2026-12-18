@@ -5,10 +5,10 @@ declare(strict_types=1);
 namespace pms\helper\workflow\builder;
 
 use InvalidArgumentException;
-use pms\helper\workflow\schema\Schema;
+use pms\helper\fetch\ParamRules;
 use pms\helper\workflow\validator\WorkflowValidator;
 
-/** 节点类声明数据契约，每个实例持有独立的 UUID。连接由 WorkflowBuilder 管理。 */
+/** 节点类以字段规则声明输入、输出，每个实例持有独立的 UUID。连接由 WorkflowBuilder 管理。 */
 abstract class NodeBuilder
 {
     public const NAME = '';
@@ -19,18 +19,18 @@ abstract class NodeBuilder
     protected array $hooks = [];
 
     public readonly string $uuid;
-    public readonly Schema $inputSchema;
-    public readonly Schema $outputSchema;
+    public readonly ParamRules $inputRules;
+    public readonly ParamRules $outputRules;
 
-    /** 实例化时编译字段声明，生成本次节点标识。 */
+    /** 实例化时编译字段规则，生成本次节点标识。 */
     public function __construct()
     {
         if (trim(static::NAME) === '') {
             throw new InvalidArgumentException(static::class . ' 须声明节点 NAME');
         }
         $this->uuid = self::newUuid();
-        $this->inputSchema = Schema::fromRules($this->input);
-        $this->outputSchema = Schema::fromRules($this->output);
+        $this->inputRules = ParamRules::fromArray($this->input, 'input');
+        $this->outputRules = ParamRules::fromArray($this->output, 'output');
     }
 
     /** 业务节点与接线节点共用 UUID v4。 */
@@ -49,8 +49,8 @@ abstract class NodeBuilder
             'uuid' => $this->uuid,
             'name' => static::NAME,
             'type' => $this->type,
-            'input' => $this->inputSchema->declaration(),
-            'output' => $this->outputSchema->declaration(),
+            'input' => $this->inputRules->toArray(),
+            'output' => $this->outputRules->toArray(),
         ];
         if (isset(WorkflowValidator::BRANCHES[$this->type])) {
             $node['branches'] = array_fill_keys(WorkflowValidator::BRANCHES[$this->type], []);

@@ -1,7 +1,7 @@
 {
     "name": "superpms/helper-workflow",
     "license": "Apache-2.0",
-    "description": "pms helper workflow: workflow JSON validation, type declarations and reference paths",
+    "description": "pms helper workflow: workflow JSON validation, node builders and reference paths",
     "autoload": {
         "psr-4": {
             "pms\\helper\\workflow\\": "src/pms/helper/workflow/"
