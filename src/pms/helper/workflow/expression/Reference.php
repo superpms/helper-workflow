@@ -3,6 +3,7 @@
 namespace pms\helper\workflow\expression;
 
 use InvalidArgumentException;
+use pms\helper\fetch\EnvelopeTemplate;
 
 /**
  * 引用路径：$<节点uuid>.a.b、input.a.b、output.a.b、response.a.b、props.a、runtime.a.b、caller、approvers、
@@ -73,13 +74,7 @@ final class Reference
     public function resolve(array $scope): mixed
     {
         $current = $this->root === 'node' ? ($scope['nodes'][$this->node] ?? null) : ($scope[$this->root] ?? null);
-        foreach ($this->segments as $segment) {
-            if (!is_array($current) || !array_key_exists($segment, $current)) {
-                return null;
-            }
-            $current = $current[$segment];
-        }
-        return $current;
+        return EnvelopeTemplate::valueAt($current, $this->segments);
     }
 
     /**
